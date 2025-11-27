@@ -1,0 +1,6 @@
+id=zygisk_module
+name=Zygisk Module Template
+version=v1.0
+versionCode=100
+author=Your Name
+description=Zygisk Module Template - Modify this for your module

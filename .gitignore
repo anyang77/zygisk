@@ -1,0 +1,29 @@
+# Gradle
+.gradle/
+build/
+out/
+.cxx/
+
+# IDE
+.idea/
+.vscode/
+*.iml
+*.iws
+*.ipr
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Local properties
+local.properties
+
+# Compiled files
+*.class
+*.dex
+*.so
+
+# Module files (generated during build)
+module/zygisk/
+module/classes.dex
+module/META-INF/
