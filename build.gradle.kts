@@ -7,28 +7,16 @@ android {
     namespace = "com.example.hook"
     compileSdk = 30
     ndkVersion = "25.1.8937393"
+    buildToolsVersion = "30.0.3"
 
     defaultConfig {
         minSdk = 16
         compileSdk = 30
 
-        packaging{
-            resources {
-                excludes += "META-INF/**"
-            }
-            jniLibs {
-                excludes += "**/liblog.so"
-                excludes += "**/libdobby.so"
-                excludes += "**/libdl.so"
-            }
-        }
-
-        externalNativeBuild{
-            cmake{
+        externalNativeBuild {
+            cmake {
                 arguments += "-DANDROID_STL=none"
                 arguments += "-DCMAKE_BUILD_TYPE=MinSizeRel"
-                arguments += "-DPlugin.Android.BionicLinkerUtil=ON"
-
                 cppFlags += "-std=c++2b"
                 cppFlags += "-fno-exceptions"
                 cppFlags += "-fno-rtti"
@@ -88,10 +76,8 @@ tasks.register("createDex") {
         if (classesDir.exists()) {
             // 使用 d8 工具将 .class 文件转换为 DEX
             val androidSdkPath = android.sdkDirectory
-            val d8Tool = androidSdkPath.resolve("build-tools").listFiles()
-                ?.sortedByDescending { it.name }
-                ?.firstOrNull()
-                ?.resolve("d8.bat")
+            val buildToolsVersion = android.buildToolsVersion
+            val d8Tool = androidSdkPath.resolve("build-tools/$buildToolsVersion/d8.bat")
 
             if (d8Tool?.exists() == true) {
                 val classFiles = classesDir.walk()
@@ -101,11 +87,7 @@ tasks.register("createDex") {
 
                 if (classFiles.isNotEmpty()) {
                     exec {
-                        // 使用系统的 JAVA_HOME 环境变量，如果没有则使用 gradle 的 java
-                        val javaHome = System.getenv("JAVA_HOME") ?: System.getProperty("java.home")
-                        if (javaHome != null) {
-                            environment("JAVA_HOME", javaHome)
-                        }
+                        // 使用 gradle 的 java 版本
                         commandLine(d8Tool.absolutePath, "--output", dexOutputDir.absolutePath, *classFiles.toTypedArray())
                     }
                     println("✓ 已生成 DEX 文件: ${dexFile.absolutePath}")

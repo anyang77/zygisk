@@ -4,6 +4,9 @@ pluginManagement {
         google()
         mavenCentral()
     }
+    plugins {
+        id("com.android.library") version "7.0.4"
+    }
 }
 
 dependencyResolutionManagement {
@@ -11,7 +14,7 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
-        maven("https://maven.rikka.app/releases")
+        maven { url 'https://maven.rikka.app/releases' }
     }
 }
 
