@@ -17,7 +17,9 @@ android {
             cmake {
                 arguments += "-DANDROID_STL=none"
                 arguments += "-DCMAKE_BUILD_TYPE=MinSizeRel"
+                cFlags += "-Wno-error"
                 cppFlags += "-std=c++2b"
+                cppFlags += "-Wno-error"
                 cppFlags += "-fno-exceptions"
                 cppFlags += "-fno-rtti"
                 cppFlags += "-fvisibility=hidden"
@@ -74,28 +76,29 @@ tasks.register("createDex") {
         val dexFile = dexOutputDir.resolve("classes.dex")
 
         if (classesDir.exists()) {
-            // 使用 d8 工具将 .class 文件转换为 DEX
+            // 使用 dx.jar 工具将 .class 文件转换为 DEX
             val androidSdkPath = android.sdkDirectory
             val buildToolsVersion = android.buildToolsVersion
-            val d8Tool = androidSdkPath.resolve("build-tools/$buildToolsVersion/d8.bat")
+            val dxJar = androidSdkPath.resolve("build-tools/$buildToolsVersion/lib/dx.jar")
 
-            if (d8Tool?.exists() == true) {
-                val classFiles = classesDir.walk()
-                    .filter { it.isFile && it.extension == "class" }
-                    .map { it.absolutePath }
-                    .toList()
-
-                if (classFiles.isNotEmpty()) {
-                    exec {
-                        // 使用 gradle 的 java 版本
-                        commandLine(d8Tool.absolutePath, "--output", dexOutputDir.absolutePath, *classFiles.toTypedArray())
-                    }
-                    println("✓ 已生成 DEX 文件: ${dexFile.absolutePath}")
+            if (dxJar.exists()) {
+                exec {
+                    // 使用 Java 直接运行 dx.jar
+                    commandLine(
+                        "java",
+                        "-jar", dxJar.absolutePath,
+                        "--dex",
+                        "--output", dexFile.absolutePath,
+                        classesDir.absolutePath
+                    )
+                }
+                if (dexFile.exists()) {
+                    println("✓ 已生成 DEX 文件: ${dexFile.absolutePath} (${dexFile.length()} bytes)")
                 } else {
-                    println("✗ 没有找到 .class 文件")
+                    println("✗ DEX 文件未生成")
                 }
             } else {
-                println("✗ 找不到 d8 工具")
+                println("✗ 找不到 dx.jar: ${dxJar.absolutePath}")
             }
         } else {
             println("✗ classes 目录不存在: ${classesDir.absolutePath}")

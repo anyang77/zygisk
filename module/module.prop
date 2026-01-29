@@ -1,6 +1,6 @@
 id=zygisk_module
 name=Zygisk Module Template
+author=Your Name
+description=Java-only hook framework for Zygisk
 version=v1.0
 versionCode=100
-author=Your Name
-description=Zygisk Module Template - Modify this for your module

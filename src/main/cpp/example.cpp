@@ -1,5 +1,6 @@
 #include <jni.h>
 #include <string>
+#include <vector>
 #include <cstring>
 #include <pthread.h>
 #include <unistd.h>
@@ -19,39 +20,40 @@ using zygisk::Api;
 using zygisk::AppSpecializeArgs;
 using zygisk::ServerSpecializeArgs;
 
-// ========== 配置参数（修改这些来适配你的模块）==========
+// ========== Configuration Parameters ==========
 #define LOG_TAG "ZygiskModule"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
 
-// DEX 文件路径（Magisk 模块目录，修改为你的模块名）
+// DEX file path (modify to your module name)
 static const char* DEX_PATH = "/data/adb/modules/zygisk_module/classes.dex";
 
-// Helper 类名（修改为你的 Helper 类）
+// Helper class name (modify to your Helper class)
 static const char* HELPER_CLASS_NAME = "com.example.hook.HookHelper";
 
-// 目标应用包名（修改为你的目标应用）
-static const char* TARGET_APP = "com.example.app";
+// Scope configuration (will be read from Java at runtime)
+static std::vector<std::string> g_target_apps;
+static bool g_enable_framework_hook = true;
 
-// ========== 全局变量 ==========
+// ========== Global Variables ==========
 static JavaVM* g_jvm = nullptr;
 static jobject g_class_loader = nullptr;
-static Api* g_api = nullptr;  // 保存 api 指针用于卸载
+static Api* g_api = nullptr;
 
-// LSPlant 相关
+// LSPlant related
 static bool g_lsplant_initialized = false;
-static jobject g_backup_method = nullptr;
 
-// DEX 文件内容（在 preAppSpecialize 阶段读取，此时有 root 权限）
+// DEX file content (loaded in preAppSpecialize with root access)
 static uint8_t* g_dex_data = nullptr;
 static size_t g_dex_size = 0;
 
-// ========== Pine ElfImg 符号解析器（来自 Aliucord/hook 项目）==========
+// ========== Pine ElfImg Symbol Resolver ==========
 static pine::ElfImg g_elf_img;
 static bool g_elf_img_initialized = false;
 static size_t g_page_size = 0;
 
-// mprotect 辅助函数（来自 Aliucord/hook）
+// mprotect helper functions
 #define ALIGN_DOWN(addr, page_size)         ((addr) & -(page_size))
 #define ALIGN_UP(addr, page_size)           (((addr) + ((page_size) - 1)) & ~((page_size) - 1))
 
@@ -78,7 +80,7 @@ static bool InlineUnhooker(void *func) {
     return DobbyDestroy(func) == 0;
 }
 
-// 初始化 LSPlant
+// Initialize LSPlant
 static bool initLSPlant(JNIEnv* env) {
     if (g_lsplant_initialized) return true;
 
@@ -115,7 +117,7 @@ static bool initLSPlant(JNIEnv* env) {
     return g_lsplant_initialized;
 }
 
-// 在 preAppSpecialize 阶段读取 DEX 文件（此时有 root 权限）
+// Load DEX file to memory in preAppSpecialize (with root access)
 static bool loadDexToMemory() {
     int fd = open(DEX_PATH, O_RDONLY);
     if (fd < 0) return false;
@@ -170,7 +172,6 @@ static jclass loadHelperClass(JNIEnv* env) {
     }
 
     jmethodID load_class = env->GetMethodID(in_memory_loader_class, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
-    // 修改为你的 Helper 类名
     jstring helper_class_name = env->NewStringUTF(HELPER_CLASS_NAME);
     jclass helper_class_local = (jclass)env->CallObjectMethod(dex_loader, load_class, helper_class_name);
     if (env->ExceptionCheck()) { env->ExceptionClear(); helper_class_local = nullptr; }
@@ -185,7 +186,7 @@ static jclass loadHelperClass(JNIEnv* env) {
     return helper_class_global;
 }
 
-// 使用 ClassLoader 加载类
+// Find class using ClassLoader
 static jclass findClassWithLoader(JNIEnv* env, const char* class_name) {
     if (!g_class_loader) return nullptr;
 
@@ -198,63 +199,361 @@ static jclass findClassWithLoader(JNIEnv* env, const char* class_name) {
     return result;
 }
 
-// ========== 辅助函数示例 ==========
-// 这些是通用的辅助函数，用于在 Hook 中查找和操作方法
-// 根据你的需要修改或添加新的辅助函数
+/**
+ * Read scope configuration from Java
+ * 从 Java 读取作用域配置
+ */
+static void readScopeConfig(JNIEnv* env, jclass helper_class) {
+    // 读取 Framework hook 开关
+    jmethodID enable_framework_method = env->GetStaticMethodID(helper_class, "enableFrameworkHook", "()Z");
+    if (enable_framework_method) {
+        jboolean enable = env->CallStaticBooleanMethod(helper_class, enable_framework_method);
+        g_enable_framework_hook = (enable == JNI_TRUE);
+        LOGI("[Scope] Framework hook: %s", g_enable_framework_hook ? "enabled" : "disabled");
+    } else {
+        env->ExceptionClear();
+    }
 
-// 示例：通过方法名和签名查找方法
-// static jobject findMethodBySignature(JNIEnv* env, jclass target_class,
-//                                      const char* method_name, const char* signature) {
-//     jmethodID method = env->GetMethodID(target_class, method_name, signature);
-//     if (method) {
-//         jobject local = env->ToReflectedMethod(target_class, method, JNI_FALSE);
-//         jobject global = env->NewGlobalRef(local);
-//         env->DeleteLocalRef(local);
-//         return global;
-//     }
-//     env->ExceptionClear();
-//     return nullptr;
-// }
+    // 读取目标应用列表
+    g_target_apps.clear();
+    jmethodID get_apps_method = env->GetStaticMethodID(helper_class, "getTargetApps", "()Ljava/util/List;");
+    if (get_apps_method) {
+        jobject apps_list = env->CallStaticObjectMethod(helper_class, get_apps_method);
+        if (apps_list && !env->ExceptionCheck()) {
+            // 检查是否为 null（表示不 hook 应用层）
+            if (apps_list) {
+                jclass list_class = env->FindClass("java/util/List");
+                jmethodID size_method = env->GetMethodID(list_class, "size", "()I");
+                jmethodID get_method = env->GetMethodID(list_class, "get", "(I)Ljava/lang/Object;");
 
-// 示例：通过反射枚举查找方法
-// static jobject findMethodByName(JNIEnv* env, jclass target_class, const char* method_name) {
-//     jclass class_class = env->FindClass("java/lang/Class");
-//     jmethodID get_declared_methods = env->GetMethodID(class_class, "getDeclaredMethods", "()[Ljava/lang/reflect/Method;");
-//     jobjectArray methods = (jobjectArray)env->CallObjectMethod(target_class, get_declared_methods);
-//
-//     jsize count = methods ? env->GetArrayLength(methods) : 0;
-//     jclass method_class = env->FindClass("java/lang/reflect/Method");
-//     jmethodID get_name = env->GetMethodID(method_class, "getName", "()Ljava/lang/String;");
-//
-//     jobject result = nullptr;
-//     for (jsize i = 0; i < count && !result; i++) {
-//         jobject m = env->GetObjectArrayElement(methods, i);
-//         jstring name = (jstring)env->CallObjectMethod(m, get_name);
-//         const char* name_c = env->GetStringUTFChars(name, nullptr);
-//
-//         if (strcmp(name_c, method_name) == 0) {
-//             result = env->NewGlobalRef(m);
-//         }
-//         env->ReleaseStringUTFChars(name, name_c);
-//         env->DeleteLocalRef(name);
-//         env->DeleteLocalRef(m);
-//     }
-//
-//     if (methods) env->DeleteLocalRef(methods);
-//     env->DeleteLocalRef(method_class);
-//     env->DeleteLocalRef(class_class);
-//     return result;
-// }
+                jint size = env->CallIntMethod(apps_list, size_method);
 
-// ========== Hook 线程 ==========
-// 这是 Hook 的主要逻辑，在这里添加你的 Hook 代码
+                if (size == 0) {
+                    LOGI("[Scope] Hooking ALL apps (empty list = all apps)");
+                    // 空列表表示 hook 所有应用，保持 g_target_apps 为空
+                } else {
+                    for (jint i = 0; i < size; i++) {
+                        jstring app = (jstring)env->CallObjectMethod(apps_list, get_method, i);
+                        if (app && !env->ExceptionCheck()) {
+                            const char* app_str = env->GetStringUTFChars(app, nullptr);
+                            g_target_apps.push_back(std::string(app_str));
+                            LOGI("[Scope] Target app: %s", app_str);
+                            env->ReleaseStringUTFChars(app, app_str);
+                            env->DeleteLocalRef(app);
+                        }
+                    }
+                }
+                env->DeleteLocalRef(list_class);
+                env->DeleteLocalRef(apps_list);
+            }
+        } else {
+            env->ExceptionClear();
+            LOGI("[Scope] getTargetApps() returned null - no app layer hooking");
+        }
+    } else {
+        env->ExceptionClear();
+    }
+}
+
+/**
+ * Check if an app should be hooked
+ * 检查应用是否应该被 hook
+ */
+static bool shouldHookApp(const char* package_name) {
+    // 如果列表为空且不是"全部"模式，不 hook
+    // 如果启用了 Framework hook 且没有指定应用，不 hook 应用层
+    if (g_enable_framework_hook && g_target_apps.empty()) {
+        return false;  // 只 hook Framework
+    }
+
+    // 如果列表为空（"全部"模式），hook 所有应用
+    if (g_target_apps.empty()) {
+        return true;
+    }
+
+    // 检查是否在目标列表中
+    std::string pkg(package_name);
+    for (const auto& target : g_target_apps) {
+        if (target == pkg) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Apply hooks from Java-defined rules
+ * 通用 Hook 函数 - 从 Java 定义的规则读取并应用 Hook
+ */
+static void applyHooksFromRules(JNIEnv* env, jclass helper_class, jobject helper_instance, const char* layer_name) {
+    LOGI("[%s] Reading hook rules from Java...", layer_name);
+
+    // 调用 Java 的 getHookRules() 方法获取 Hook 规则列表
+    jmethodID get_rules_method = env->GetStaticMethodID(helper_class, "getHookRules", "()Ljava/util/List;");
+    if (!get_rules_method) {
+        LOGE("[%s] getHookRules() method not found", layer_name);
+        env->ExceptionClear();
+        return;
+    }
+
+    jobject rules_list = env->CallStaticObjectMethod(helper_class, get_rules_method);
+    if (!rules_list || env->ExceptionCheck()) {
+        env->ExceptionClear();
+        LOGE("[%s] Failed to get hook rules", layer_name);
+        return;
+    }
+
+    // 获取 List 大小
+    jclass list_class = env->FindClass("java/util/List");
+    jmethodID size_method = env->GetMethodID(list_class, "size", "()I");
+    jint rules_count = env->CallIntMethod(rules_list, size_method);
+
+    if (rules_count == 0) {
+        LOGI("[%s] No hook rules defined", layer_name);
+        env->DeleteLocalRef(rules_list);
+        env->DeleteLocalRef(list_class);
+        return;
+    }
+
+    LOGI("[%s] Found %d hook rules", layer_name, rules_count);
+
+    // 获取 List 的 get 方法
+    jmethodID get_method = env->GetMethodID(list_class, "get", "(I)Ljava/lang/Object;");
+
+    // 获取 HookRule 类的字段 ID
+    jclass hook_rule_class = env->FindClass("com/example/hook/HookHelper$HookRule");
+    if (!hook_rule_class) {
+        LOGE("[%s] HookRule class not found", layer_name);
+        env->DeleteLocalRef(rules_list);
+        env->DeleteLocalRef(list_class);
+        env->ExceptionClear();
+        return;
+    }
+
+    jfieldID target_class_field = env->GetFieldID(hook_rule_class, "targetClass", "Ljava/lang/String;");
+    jfieldID target_method_field = env->GetFieldID(hook_rule_class, "targetMethod", "Ljava/lang/String;");
+    jfieldID method_signature_field = env->GetFieldID(hook_rule_class, "methodSignature", "Ljava/lang/String;");
+    jfieldID callback_method_field = env->GetFieldID(hook_rule_class, "callbackMethod", "Ljava/lang/String;");
+    jfieldID is_static_field = env->GetFieldID(hook_rule_class, "isStatic", "Z");
+
+    int success_count = 0;
+    int failed_count = 0;
+
+    // 遍历所有 Hook 规则
+    for (jint i = 0; i < rules_count; i++) {
+        jobject rule = env->CallObjectMethod(rules_list, get_method, i);
+        if (!rule || env->ExceptionCheck()) {
+            env->ExceptionClear();
+            continue;
+        }
+
+        // 读取 Hook 规则的字段
+        jstring target_class_str = (jstring)env->GetObjectField(rule, target_class_field);
+        jstring target_method_str = (jstring)env->GetObjectField(rule, target_method_field);
+        jstring method_signature_str = (jstring)env->GetObjectField(rule, method_signature_field);
+        jstring callback_method_str = (jstring)env->GetObjectField(rule, callback_method_field);
+        jboolean is_static = env->GetBooleanField(rule, is_static_field);
+
+        if (!target_class_str || !target_method_str || !method_signature_str || !callback_method_str) {
+            LOGE("[%s] Invalid hook rule at index %d", layer_name, i);
+            env->DeleteLocalRef(rule);
+            continue;
+        }
+
+        // 转换字符串为 C 字符串
+        const char* target_class_cstr = env->GetStringUTFChars(target_class_str, nullptr);
+        const char* target_method_cstr = env->GetStringUTFChars(target_method_str, nullptr);
+        const char* method_signature_cstr = env->GetStringUTFChars(method_signature_str, nullptr);
+        const char* callback_method_cstr = env->GetStringUTFChars(callback_method_str, nullptr);
+
+        LOGI("[%s] Hooking: %s.%s%s", layer_name, target_class_cstr, target_method_cstr, method_signature_cstr);
+
+        // 查找目标类
+        jclass target_class = env->FindClass(target_class_cstr);
+        if (!target_class) {
+            env->ExceptionClear();
+            LOGW("[%s] Class not found: %s", layer_name, target_class_cstr);
+            failed_count++;
+        } else {
+            // 获取目标方法的 jmethodID
+            jmethodID target_method_id;
+            if (strcmp(target_method_cstr, "<init>") == 0) {
+                // 构造函数
+                target_method_id = env->GetMethodID(target_class, "<init>", method_signature_cstr);
+            } else if (is_static) {
+                // 静态方法
+                target_method_id = env->GetStaticMethodID(target_class, target_method_cstr, method_signature_cstr);
+            } else {
+                // 实例方法
+                target_method_id = env->GetMethodID(target_class, target_method_cstr, method_signature_cstr);
+            }
+
+            if (!target_method_id) {
+                env->ExceptionClear();
+                LOGW("[%s] Method not found: %s.%s%s", layer_name, target_class_cstr, target_method_cstr, method_signature_cstr);
+                failed_count++;
+            } else {
+                // 转换为反射方法对象
+                jobject reflected_target = env->ToReflectedMethod(target_class, target_method_id, is_static ? JNI_TRUE : JNI_FALSE);
+                if (!reflected_target) {
+                    env->ExceptionClear();
+                    LOGW("[%s] Failed to reflect method", layer_name);
+                    failed_count++;
+                } else {
+                    // 获取回调方法的 jmethodID（实例方法）
+                    jmethodID callback_method_id = env->GetMethodID(helper_class, callback_method_cstr, "([Ljava/lang/Object;)Ljava/lang/Object;");
+                    if (!callback_method_id) {
+                        env->ExceptionClear();
+                        LOGW("[%s] Callback method not found: %s", layer_name, callback_method_cstr);
+                        failed_count++;
+                    } else {
+                        // 转换回调方法为反射方法对象
+                        jobject reflected_callback = env->ToReflectedMethod(helper_class, callback_method_id, JNI_FALSE);
+                        if (!reflected_callback) {
+                            env->ExceptionClear();
+                            LOGW("[%s] Failed to reflect callback method", layer_name);
+                            failed_count++;
+                        } else {
+                            // 执行 Hook，使用 helper_instance 作为 hooker_object
+                            jobject backup = lsplant::Hook(env, reflected_target, helper_instance, reflected_callback);
+
+                            // 验证 Hook 是否成功
+                            bool is_hooked = lsplant::IsHooked(env, reflected_target);
+
+                            if (backup && is_hooked) {
+                                LOGI("[%s] ✓ Successfully hooked: %s.%s()", layer_name, target_class_cstr, target_method_cstr);
+                                success_count++;
+                            } else {
+                                LOGE("[%s] ✗ Failed to hook: %s.%s() (backup=%p, IsHooked=%d)", layer_name, target_class_cstr, target_method_cstr, backup, is_hooked);
+                                failed_count++;
+                            }
+
+                            env->DeleteLocalRef(reflected_callback);
+                        }
+                    }
+                    env->DeleteLocalRef(reflected_target);
+                }
+                env->DeleteLocalRef(target_class);
+            }
+        }
+
+        // 清理字符串
+        if (target_class_cstr) env->ReleaseStringUTFChars(target_class_str, target_class_cstr);
+        if (target_method_cstr) env->ReleaseStringUTFChars(target_method_str, target_method_cstr);
+        if (method_signature_cstr) env->ReleaseStringUTFChars(method_signature_str, method_signature_cstr);
+        if (callback_method_cstr) env->ReleaseStringUTFChars(callback_method_str, callback_method_cstr);
+
+        env->DeleteLocalRef(target_class_str);
+        env->DeleteLocalRef(target_method_str);
+        env->DeleteLocalRef(method_signature_str);
+        env->DeleteLocalRef(callback_method_str);
+        env->DeleteLocalRef(rule);
+    }
+
+    LOGI("[%s] Hook complete: %d succeeded, %d failed", layer_name, success_count, failed_count);
+
+    env->DeleteLocalRef(hook_rule_class);
+    env->DeleteLocalRef(rules_list);
+    env->DeleteLocalRef(list_class);
+}
+
+// ========== Framework Hook Thread (system_server) ==========
+static void* frameworkHookThread(void* arg) {
+    JNIEnv* env = nullptr;
+    if (g_jvm->AttachCurrentThread(&env, nullptr) != JNI_OK) return nullptr;
+
+    LOGI("========== Framework Hook Thread Started ==========");
+
+    // Wait for system_server to fully initialize
+    sleep(5);
+
+    // Initialize LSPlant
+    if (!initLSPlant(env)) {
+        LOGE("[Framework] LSPlant initialization failed");
+        g_jvm->DetachCurrentThread();
+        return nullptr;
+    }
+    LOGI("[Framework] LSPlant initialized successfully");
+
+    // Get system_server's ClassLoader
+    jclass thread_class = env->FindClass("java/lang/Thread");
+    if (thread_class) {
+        jmethodID current_thread_method = env->GetStaticMethodID(thread_class, "currentThread", "()Ljava/lang/Thread;");
+        jobject thread = env->CallStaticObjectMethod(thread_class, current_thread_method);
+        if (thread) {
+            jmethodID get_context_loader = env->GetMethodID(thread_class, "getContextClassLoader", "()Ljava/lang/ClassLoader;");
+            jobject boot_loader = env->CallObjectMethod(thread, get_context_loader);
+            if (boot_loader) {
+                if (g_class_loader) env->DeleteGlobalRef(g_class_loader);
+                g_class_loader = env->NewGlobalRef(boot_loader);
+                env->DeleteLocalRef(boot_loader);
+            }
+            env->DeleteLocalRef(thread);
+        }
+        env->DeleteLocalRef(thread_class);
+    }
+
+    // Load Helper class
+    jclass helper_class = loadHelperClass(env);
+    if (!helper_class) {
+        LOGE("[Framework] Failed to load Helper class");
+        g_jvm->DetachCurrentThread();
+        return nullptr;
+    }
+    LOGI("[Framework] Helper class loaded");
+
+    // Call frameworkInit() method
+    jmethodID framework_init_mid = env->GetStaticMethodID(helper_class, "frameworkInit", "()V");
+    if (framework_init_mid) {
+        env->CallStaticVoidMethod(helper_class, framework_init_mid);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        LOGI("[Framework] frameworkInit() executed");
+    }
+
+    // Create HookHelper instance for callback methods
+    jmethodID helper_constructor = env->GetMethodID(helper_class, "<init>", "()V");
+    if (!helper_constructor) {
+        LOGE("[Framework] HookHelper constructor not found");
+        env->ExceptionClear();
+        g_jvm->DetachCurrentThread();
+        return nullptr;
+    }
+
+    jobject helper_instance = env->NewObject(helper_class, helper_constructor);
+    if (!helper_instance) {
+        LOGE("[Framework] Failed to create HookHelper instance");
+        env->ExceptionClear();
+        g_jvm->DetachCurrentThread();
+        return nullptr;
+    }
+
+    // Create global reference to prevent GC
+    jobject helper_instance_global = env->NewGlobalRef(helper_instance);
+    env->DeleteLocalRef(helper_instance);
+    LOGI("[Framework] HookHelper instance created");
+
+    // Apply hooks from Java-defined rules
+    applyHooksFromRules(env, helper_class, helper_instance_global, "Framework");
+
+    // Clean up
+    env->DeleteGlobalRef(helper_instance_global);
+
+    LOGI("[Framework] ========== Framework Hook Complete ==========");
+
+    g_jvm->DetachCurrentThread();
+    return nullptr;
+}
+
+// ========== App Hook Thread ==========
 static void* hookThread(void* arg) {
     JNIEnv* env = nullptr;
     if (g_jvm->AttachCurrentThread(&env, nullptr) != JNI_OK) return nullptr;
 
+    LOGI("========== App Hook Thread Started ==========");
+
     sleep(5);
 
-    // 获取 Application ClassLoader
+    // Get Application ClassLoader
     jclass at_class = env->FindClass("android/app/ActivityThread");
     if (at_class) {
         jmethodID cur_app_mid = env->GetStaticMethodID(at_class, "currentApplication", "()Landroid/app/Application;");
@@ -273,46 +572,63 @@ static void* hookThread(void* arg) {
         env->DeleteLocalRef(at_class);
     } else { env->ExceptionClear(); }
 
-    // 初始化 LSPlant
+    // Initialize LSPlant
     if (!initLSPlant(env)) {
-        LOGE("LSPlant 初始化失败");
+        LOGE("LSPlant initialization failed");
         g_jvm->DetachCurrentThread();
         return nullptr;
     }
 
-    // 加载 Helper 类
+    // Load Helper class
     jclass helper_class = loadHelperClass(env);
     if (!helper_class) {
-        LOGE("加载 Helper 类失败");
+        LOGE("Failed to load Helper class");
         g_jvm->DetachCurrentThread();
         return nullptr;
     }
 
-    // 调用 Helper 类的 init() 方法
+    // Call init() method
     jmethodID init_mid = env->GetStaticMethodID(helper_class, "init", "()V");
     if (init_mid) {
         env->CallStaticVoidMethod(helper_class, init_mid);
         if (env->ExceptionCheck()) env->ExceptionClear();
-        LOGI("✓ HookHelper.init() 执行完成");
-    } else {
-        LOGE("找不到 init() 方法");
+        LOGI("HookHelper.init() executed");
     }
 
-    // ========== 在这里添加你的 Hook 逻辑 ==========
-    // 示例：
-    // 1. 使用 findClassWithLoader() 加载目标类
-    // 2. 使用 findTargetMethod() 或 findCastCallbackMethod() 找到目标方法
-    // 3. 使用 lsplant::Hook() 进行 Hook
-    // 4. 保存 backup 方法以便调用原始方法
-    //
-    // 参考原始代码中的 Hook 逻辑
+    // Create HookHelper instance for callback methods
+    jmethodID helper_constructor = env->GetMethodID(helper_class, "<init>", "()V");
+    if (!helper_constructor) {
+        LOGE("HookHelper constructor not found");
+        env->ExceptionClear();
+        g_jvm->DetachCurrentThread();
+        return nullptr;
+    }
 
-    LOGI("✓ Hook 线程完成");
+    jobject helper_instance = env->NewObject(helper_class, helper_constructor);
+    if (!helper_instance) {
+        LOGE("Failed to create HookHelper instance");
+        env->ExceptionClear();
+        g_jvm->DetachCurrentThread();
+        return nullptr;
+    }
 
-    // Hook 完成后立即卸载模块以避免被检测
+    // Create global reference to prevent GC
+    jobject helper_instance_global = env->NewGlobalRef(helper_instance);
+    env->DeleteLocalRef(helper_instance);
+    LOGI("HookHelper instance created");
+
+    // Apply hooks from Java-defined rules
+    applyHooksFromRules(env, helper_class, helper_instance_global, "App");
+
+    // Clean up
+    env->DeleteGlobalRef(helper_instance_global);
+
+    LOGI("========== App Hook Complete ==========");
+
+    // Unload module after hooking to avoid detection
     if (g_api) {
         g_api->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
-        LOGI("✓ 模块已卸载");
+        LOGI("Module unloaded");
     }
 
     g_jvm->DetachCurrentThread();
@@ -324,21 +640,36 @@ public:
     void onLoad(Api *api, JNIEnv *env) override {
         this->api = api;
         this->env = env;
-        g_api = api;  // 保存全局 api 指针
+        g_api = api;
         env->GetJavaVM(&g_jvm);
     }
 
     void preAppSpecialize(AppSpecializeArgs *args) override {
+        // Load Helper class to read scope configuration
+        bool scope_loaded = false;
+        if (loadDexToMemory()) {
+            jclass helper_class = loadHelperClass(env);
+            if (helper_class) {
+                readScopeConfig(env, helper_class);
+                scope_loaded = true;
+                env->DeleteGlobalRef(helper_class);
+            }
+        }
+
+        // Check if we should hook this app
         const char *p = env->GetStringUTFChars(args->nice_name, nullptr);
-        // 修改为你的目标应用包名
-        if (strcmp(p, TARGET_APP) == 0) {
+
+        if (shouldHookApp(p)) {
             f = true;
-            loadDexToMemory();
-            LOGI("✓ 目标应用: %s", p);
+            if (!scope_loaded) {
+                loadDexToMemory();
+            }
+            LOGI("Target app: %s", p);
         } else {
-            // 不是目标应用，立即卸载模块以避免被检测
+            // Not target app, unload module immediately
             api->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
         }
+
         env->ReleaseStringUTFChars(args->nice_name, p);
     }
 
@@ -363,10 +694,70 @@ public:
         pthread_detach(th);
     }
 
+    // ========== Framework Layer Hook (system_server) ==========
+    void preServerSpecialize(ServerSpecializeArgs *args) override {
+        // Load Helper class to read scope configuration
+        bool should_hook_framework = true;
+
+        if (loadDexToMemory()) {
+            jclass helper_class = loadHelperClass(env);
+            if (helper_class) {
+                readScopeConfig(env, helper_class);
+
+                // Check if Framework hook is enabled
+                if (!g_enable_framework_hook) {
+                    should_hook_framework = false;
+                }
+
+                env->DeleteGlobalRef(helper_class);
+            }
+        }
+
+        if (!should_hook_framework) {
+            api->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
+            return;
+        }
+
+        LOGI("========== preServerSpecialize: system_server starting ==========");
+        sf = true;
+        LOGI("[Framework] DEX file loaded to memory");
+    }
+
+    void postServerSpecialize(const ServerSpecializeArgs *args) override {
+        if (!sf) return;
+
+        LOGI("========== postServerSpecialize: system_server started ==========");
+
+        // Get system_server's ClassLoader
+        jclass tc = env->FindClass("java/lang/Thread");
+        if (tc) {
+            jmethodID ct = env->GetStaticMethodID(tc, "currentThread", "()Ljava/lang/Thread;");
+            jobject t = env->CallStaticObjectMethod(tc, ct);
+            if (t) {
+                jmethodID gc = env->GetMethodID(tc, "getContextClassLoader", "()Ljava/lang/ClassLoader;");
+                jobject cl = env->CallObjectMethod(t, gc);
+                if (cl) {
+                    if (g_class_loader) env->DeleteGlobalRef(g_class_loader);
+                    g_class_loader = env->NewGlobalRef(cl);
+                    env->DeleteLocalRef(cl);
+                }
+                env->DeleteLocalRef(t);
+            }
+            env->DeleteLocalRef(tc);
+        } else { env->ExceptionClear(); }
+
+        // Create Framework Hook thread
+        pthread_t th;
+        pthread_create(&th, nullptr, frameworkHookThread, nullptr);
+        pthread_detach(th);
+        LOGI("[Framework] Framework Hook thread created");
+    }
+
 private:
     Api *api = nullptr;
     JNIEnv *env = nullptr;
-    bool f = false;
+    bool f = false;      // App layer hook flag
+    bool sf = false;     // Framework layer hook flag
 };
 
 REGISTER_ZYGISK_MODULE(M)
